@@ -8,6 +8,7 @@
 #import <Cocoa/Cocoa.h>
 #import <Carbon/Carbon.h>
 #import <Foundation/Foundation.h>
+#import <os/log.h>
 #import "Engine.h"
 #import "AppDelegate.h"
 #import "ViewController.h"
@@ -86,6 +87,8 @@ extern "C" {
     
     NSString* _frontMostApp = @"UnknownApp";
     
+    void DebugInit(); //typing diagnostics, see below
+    
     void OpenKeyInit() {
         //load saved data
         vFreeMark = 0;//(int)[[NSUserDefaults standardUserDefaults] integerForKey:@"FreeMark"];
@@ -113,6 +116,8 @@ extern "C" {
         LOAD_DATA(vFixChromiumBrowser, vFixChromiumBrowser);
         
         LOAD_DATA(vPerformLayoutCompat, vPerformLayoutCompat);
+        
+        DebugInit();
         
         myEventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
         pData = (vKeyHookState*)vKeyInit();
@@ -186,16 +191,207 @@ extern "C" {
         return false;
     }
 
+    //isSpotlightVisible() lists every window on screen (~2 ms), so it is asked at most
+    //once per key: the callback resets this at each keyDown, the first caller fills it
+    int _spotlightVisibleThisKey = -1;
+    BOOL spotlightVisibleThisKey() {
+        if (_spotlightVisibleThisKey < 0)
+            _spotlightVisibleThisKey = isSpotlightVisible() ? 1 : 0;
+        return _spotlightVisibleThisKey == 1;
+    }
+
+    //the caret may have left the end of Spotlight's text: an arrow key, Home/End/Page key
+    //or a click while Spotlight was open. Cleared by Esc, Cmd+A, or Spotlight closing.
+    bool _spotlightCaretMoved = false;
+
+    BOOL isInSpotlight(NSString* topApp) {
+        //Spotlight is a panel: the app behind it stays frontmost, so its window is what tells
+        BOOL inSpotlight = spotlightVisibleThisKey() || (topApp != nil && [_recommendWorkaroundDisabledApp containsObject:topApp]);
+        if (!inSpotlight) _spotlightCaretMoved = false;
+        return inSpotlight;
+    }
+
+    //keyDown or mouse down, before anything else looks at the event
+    void TrackSpotlightCaret(CGEventType type, CGKeyCode keycode, CGEventFlags flags) {
+        if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown) {
+            if (spotlightVisibleThisKey()) _spotlightCaretMoved = true;
+            return;
+        }
+        if (type != kCGEventKeyDown) return;
+        switch (keycode) {
+            case kVK_LeftArrow: case kVK_RightArrow: case kVK_UpArrow: case kVK_DownArrow:
+            case kVK_Home: case kVK_End: case kVK_PageUp: case kVK_PageDown:
+                if (spotlightVisibleThisKey()) _spotlightCaretMoved = true;
+                break;
+            case kVK_Escape: //clears the text or closes Spotlight
+                _spotlightCaretMoved = false;
+                break;
+            case kVK_ANSI_A: //Cmd+A: whatever is typed next replaces everything
+                if (flags & kCGEventFlagMaskCommand) _spotlightCaretMoved = false;
+                break;
+        }
+    }
+
+    NSString* spotlightDeleteMode() {
+        NSString* mode = [[NSUserDefaults standardUserDefaults] stringForKey:@"SpotlightDeleteMode"];
+        return mode ?: @"forwarddelete";
+    }
+
     BOOL shouldUseRecommendWorkaround(NSString* topApp) {
         if (!vFixRecommendBrowser) return false;
-        if (isSpotlightVisible()) return false;
-        if (topApp == nil) return true;
-        return ![_recommendWorkaroundDisabledApp containsObject:topApp];
+        //an extra character in Spotlight's search field starts a search of its own, and
+        //Spotlight brings its completion back as soon as that character is deleted
+        if (isInSpotlight(topApp)) return false;
+        return true;
+    }
+
+    /*
+     * How old characters are removed in Spotlight before the new ones are typed.
+     * While what was typed is the start of an app's name ("ca" -> Calendar, "ti" ->
+     * Ticket Viewer), Spotlight shows an inline completion, and a Backspace or a
+     * Shift+Left then only removes the completion: one character too few was deleted,
+     * so "caf" gave "caà" and "tieengs" gave "tiiếng". The completion comes back each
+     * time the text is again the start of a name. Accessibility does not report it.
+     *   forwarddelete (default): a Forward Delete before each Backspace. It removes a
+     *     completion when one is shown and does nothing when the caret is at the end.
+     *     With the caret elsewhere it would delete the next character, so after the
+     *     caret may have moved (see _spotlightCaretMoved) plain backspaces are used.
+     *   backspace: plain backspaces, as in other apps.
+     *   selection: select with Shift+Left and type over the selection (2.0.3 - 2.0.5).
+     * Switch without rebuilding:
+     *   defaults write com.tuyenmai.openkey SpotlightDeleteMode backspace
+     * Tested on macOS 15.8 only.
+     */
+    BOOL shouldUseForwardDelete(NSString* topApp) {
+        if (!isInSpotlight(topApp)) return false;
+        if (_spotlightCaretMoved) return false;
+        return [spotlightDeleteMode() isEqualToString:@"forwarddelete"];
     }
 
     BOOL shouldUseSelectionReplacement(NSString* topApp) {
-        return isSpotlightVisible() || [_recommendWorkaroundDisabledApp containsObject:topApp];
+        if (!isInSpotlight(topApp)) return false;
+        return [spotlightDeleteMode() isEqualToString:@"selection"];
     }
+
+#pragma mark - Typing diagnostics
+    //os_log needs macOS 10.11; DebugInit leaves diagnostics off on anything older,
+    //so none of the calls below are reached there
+    #pragma clang diagnostic push
+    #pragma clang diagnostic ignored "-Wunguarded-availability"
+    /*
+     * Off unless turned on with:
+     *   defaults write com.tuyenmai.openkey SpotlightDebug -bool YES
+     * (restart OpenKey). Only keystrokes typed while Spotlight is on screen are
+     * logged, plus every app when SpotlightDebugAllApps is also YES. Read with:
+     *   log stream --style compact --predicate 'subsystem == "com.tuyenmai.openkey"'
+     * Each processed key logs what the engine asked for and what OpenKey posted.
+     * The focused text field (value and selection) is read once typing pauses
+     * for 600 ms. SpotlightDebugAX also reads it just before and 80 ms after every
+     * key; those reads reach Spotlight while it handles the key, so they can change
+     * the timing being studied: leave it off when comparing delete modes.
+     */
+    bool vSpotlightDebug = false;
+    bool vSpotlightDebugAllApps = false;
+    bool vSpotlightDebugAX = false;
+    os_log_t _dbgLog = NULL;
+    dispatch_queue_t _dbgQueue = NULL;
+    unsigned long _dbgSeq = 0;
+    NSMutableString* _dbgTrace = nil; //non-nil only while a logged key is handled
+    #define DBG_TRACE(...) do { if (_dbgTrace) [_dbgTrace appendFormat:__VA_ARGS__]; } while (0)
+
+    void DebugInit() {
+        NSUserDefaults* prefs = [NSUserDefaults standardUserDefaults];
+        vSpotlightDebug = [prefs boolForKey:@"SpotlightDebug"];
+        vSpotlightDebugAllApps = [prefs boolForKey:@"SpotlightDebugAllApps"];
+        vSpotlightDebugAX = [prefs boolForKey:@"SpotlightDebugAX"];
+        if (@available(macOS 10.11, *)) {} else vSpotlightDebug = false;
+        if (!vSpotlightDebug) return;
+        _dbgLog = os_log_create("com.tuyenmai.openkey", "spotlight");
+        _dbgQueue = dispatch_queue_create("com.tuyenmai.openkey.debug", DISPATCH_QUEUE_SERIAL);
+        os_log(_dbgLog, "typing diagnostics on (all apps: %d, ax per key: %d)", vSpotlightDebugAllApps, vSpotlightDebugAX);
+    }
+
+    //show invisible and combining characters as <XXXX> so they can be seen in the log
+    NSString* DebugVisible(NSString* s, NSUInteger limit) {
+        if (s == nil) return @"(nil)";
+        NSMutableString* out = [NSMutableString string];
+        for (NSUInteger i = 0; i < s.length && i < limit; i++) {
+            unichar c = [s characterAtIndex:i];
+            if (c < 0x20 || c == 0x7F || c == 0x200C || c == 0x202F || (c >= 0x0300 && c <= 0x036F) || c > 0xFFF0)
+                [out appendFormat:@"<%04X>", c];
+            else
+                [out appendFormat:@"%C", c];
+        }
+        if (s.length > limit) [out appendString:@"…"];
+        return out;
+    }
+
+    //read the focused text field through Accessibility; runs on _dbgQueue, never in the tap
+    void DebugAXSnapshot(unsigned long seq, const char* when) {
+        AXUIElementRef sys = AXUIElementCreateSystemWide();
+        AXUIElementSetMessagingTimeout(sys, 0.25);
+        AXUIElementRef focused = NULL;
+        NSString* value = nil;
+        NSString* role = nil;
+        CFRange sel = CFRangeMake(-1, -1);
+        pid_t pid = 0;
+        AXError err = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute, (CFTypeRef*)&focused);
+        if (err == kAXErrorSuccess && focused) {
+            AXUIElementSetMessagingTimeout(focused, 0.25);
+            AXUIElementGetPid(focused, &pid);
+            CFTypeRef v = NULL;
+            if (AXUIElementCopyAttributeValue(focused, kAXValueAttribute, &v) == kAXErrorSuccess && v) {
+                if (CFGetTypeID(v) == CFStringGetTypeID()) value = (__bridge_transfer NSString*)v;
+                else CFRelease(v);
+            }
+            CFTypeRef r = NULL;
+            if (AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute, &r) == kAXErrorSuccess && r) {
+                AXValueGetValue((AXValueRef)r, kAXValueTypeCFRange, &sel);
+                CFRelease(r);
+            }
+            CFTypeRef ro = NULL;
+            if (AXUIElementCopyAttributeValue(focused, kAXRoleAttribute, &ro) == kAXErrorSuccess && ro) {
+                if (CFGetTypeID(ro) == CFStringGetTypeID()) role = (__bridge_transfer NSString*)ro;
+                else CFRelease(ro);
+            }
+            CFRelease(focused);
+        }
+        CFRelease(sys);
+        NSString* owner = pid ? [NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier : nil;
+        os_log(_dbgLog, "#%lu %{public}s ax=%d pid=%d app=%{public}@ role=%{public}@ value=\"%{public}@\" sel=(%ld,%ld)",
+               seq, when, (int)err, pid, owner ?: @"?", role ?: @"?", DebugVisible(value, 120), sel.location, sel.length);
+    }
+
+    //returns the sequence number of this key, or 0 when it is not logged
+    unsigned long DebugBeginKey() {
+        if (!vSpotlightDebug) return 0;
+        if (!vSpotlightDebugAllApps && !spotlightVisibleThisKey()) return 0;
+        unsigned long seq = ++_dbgSeq;
+        _dbgTrace = [NSMutableString string];
+        if (vSpotlightDebugAX)
+            dispatch_async(_dbgQueue, ^{ DebugAXSnapshot(seq, "before"); });
+        return seq;
+    }
+
+    void DebugEndKey(unsigned long seq, CFAbsoluteTime start, CGKeyCode key, int code, int extCode,
+                     int backspaceCount, int newCharCount, bool recommend, bool selectionReplace) {
+        if (seq == 0) return;
+        double tookMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0;
+        NSString* mode = spotlightDeleteMode();
+        os_log(_dbgLog, "#%lu key=%d front=%{public}@ spotlight=%d mode=%{public}@ table=%d stepByStep=%d code=%d ext=%d bs=%d new=%d recommend=%d selRepl=%d posted=[%{public}@] took=%.2fms",
+               seq, key, FRONT_APP ?: @"?", spotlightVisibleThisKey(), mode, vCodeTable, vSendKeyStepByStep, code, extCode,
+               backspaceCount, newCharCount, recommend, selectionReplace,
+               _dbgTrace.length ? _dbgTrace : @"pass", tookMs);
+        _dbgTrace = nil;
+        if (vSpotlightDebugAX)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC), _dbgQueue, ^{ DebugAXSnapshot(seq, "after"); });
+        //what the field shows once typing pauses; skipped if another key came since
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (seq != _dbgSeq) return;
+            dispatch_async(_dbgQueue, ^{ DebugAXSnapshot(seq, "settled"); });
+        });
+    }
+    #pragma clang diagnostic pop
     
     void saveSmartSwitchKeyData() {
         getSmartSwitchKeySaveData(savedSmartSwitchKeyData);
@@ -255,6 +451,7 @@ extern "C" {
         _newEventUp = CGEventCreateKeyboardEvent(myEventSource, 0, false);
         CGEventKeyboardSetUnicodeString(_newEventDown, 1, &ch);
         CGEventKeyboardSetUnicodeString(_newEventUp, 1, &ch);
+        DBG_TRACE(@" pure\"%@\"", DebugVisible([NSString stringWithCharacters:&ch length:1], 4));
         CGEventTapPostEvent(_proxy, _newEventDown);
         CGEventTapPostEvent(_proxy, _newEventUp);
         CFRelease(_newEventDown);
@@ -266,6 +463,7 @@ extern "C" {
     
     void SendKeyCode(Uint32 data) {
         _newChar = (Uint16)data;
+        DBG_TRACE(@" key(0x%X)", (unsigned)data);
         if (!(data & CHAR_CODE_MASK)) {
             if (IS_DOUBLE_CODE(vCodeTable)) //VNI
                 InsertKeyLength(1);
@@ -344,6 +542,7 @@ extern "C" {
         if ([_niceSpaceApp containsObject:FRONT_APP]) {
             _newChar = 0x200C; //Unicode character with empty space
         }
+        DBG_TRACE(@" empty<%04X>", _newChar);
         
         _newEventDown = CGEventCreateKeyboardEvent(myEventSource, 0, true);
         _newEventUp = CGEventCreateKeyboardEvent(myEventSource, 0, false);
@@ -367,10 +566,11 @@ extern "C" {
     }
 
     void SendBackspace() {
+        DBG_TRACE(@" ⌫");
         CGEventTapPostEvent(_proxy, eventBackSpaceDown);
         CGEventTapPostEvent(_proxy, eventBackSpaceUp);
         
-        if (IS_DOUBLE_CODE(vCodeTable)) { //VNI or Unicode Compound
+        if (IS_DOUBLE_CODE(vCodeTable) && !_syncKey.empty()) { //VNI or Unicode Compound
             if (_syncKey.back() > 1) {
                 if (!(vCodeTable == 3 && containUnicodeCompoundApp(FRONT_APP))) {
                     CGEventTapPostEvent(_proxy, eventBackSpaceDown);
@@ -381,7 +581,13 @@ extern "C" {
         }
     }
     
+    void SendForwardDelete() {
+        DBG_TRACE(@" ⌦");
+        SendVirtualKey(kVK_ForwardDelete);
+    }
+
     void SendShiftAndLeftArrow() {
+        DBG_TRACE(@" ⇧←");
         CGEventRef eventVkeyDown = CGEventCreateKeyboardEvent (myEventSource, KEY_LEFT, true);
         CGEventRef eventVkeyUp = CGEventCreateKeyboardEvent (myEventSource, KEY_LEFT, false);
         _privateFlag = CGEventGetFlags(eventVkeyDown);
@@ -392,7 +598,7 @@ extern "C" {
         CGEventTapPostEvent(_proxy, eventVkeyDown);
         CGEventTapPostEvent(_proxy, eventVkeyUp);
         
-        if (IS_DOUBLE_CODE(vCodeTable)) { //VNI or Unicode Compound
+        if (IS_DOUBLE_CODE(vCodeTable) && !_syncKey.empty()) { //VNI or Unicode Compound
             if (_syncKey.back() > 1) {
                 if (!(vCodeTable == 3 && containUnicodeCompoundApp(FRONT_APP))) {
                     CGEventTapPostEvent(_proxy, eventVkeyDown);
@@ -497,6 +703,7 @@ extern "C" {
         _newEventUp = CGEventCreateKeyboardEvent(myEventSource, 0, false);
         CGEventKeyboardSetUnicodeString(_newEventDown, _willContinuteSending ? 16 : _newCharSize - offset, _newCharString);
         CGEventKeyboardSetUnicodeString(_newEventUp, _willContinuteSending ? 16 : _newCharSize - offset, _newCharString);
+        DBG_TRACE(@" \"%@\"", DebugVisible([NSString stringWithCharacters:_newCharString length:(_willContinuteSending ? 16 : _newCharSize - offset)], 40));
         CGEventTapPostEvent(_proxy, _newEventDown);
         CGEventTapPostEvent(_proxy, _newEventUp);
         CFRelease(_newEventDown);
@@ -550,7 +757,9 @@ extern "C" {
         
         //send backspace
         if (pData->backspaceCount > 0) {
+            bool forwardDelete = shouldUseForwardDelete(FRONT_APP);
             for (int i = 0; i < pData->backspaceCount; i++) {
+                if (forwardDelete) SendForwardDelete();
                 SendBackspace();
             }
         }
@@ -606,6 +815,8 @@ extern "C" {
         
         _flag = CGEventGetFlags(event);
         _keycode = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+        _spotlightVisibleThisKey = -1;
+        TrackSpotlightCaret(type, _keycode, _flag);
         
         if (type == kCGEventKeyDown && vPerformLayoutCompat) {
             // If conversion fail, use current keycode
@@ -711,12 +922,16 @@ extern "C" {
         
         //handle keyboard
         if (type == kCGEventKeyDown) {
+            CFAbsoluteTime dbgStart = vSpotlightDebug ? CFAbsoluteTimeGetCurrent() : 0;
+            unsigned long dbgSeq = DebugBeginKey();
             //send event signal to Engine
             vKeyHandleEvent(vKeyEvent::Keyboard,
                             vKeyEventState::KeyDown,
                             _keycode,
                             _flag & kCGEventFlagMaskShift ? 1 : (_flag & kCGEventFlagMaskAlphaShift ? 2 : 0),
                             OTHER_CONTROL_KEY);
+            int dbgCode = pData->code, dbgExt = pData->extCode, dbgBs = pData->backspaceCount, dbgNew = pData->newCharCount;
+            bool dbgRecommend = false, dbgSelRepl = false;
             if (pData->code == vDoNothing) { //do nothing
                 if (IS_DOUBLE_CODE(vCodeTable)) { //VNI
                     if (pData->extCode == 1) { //break key
@@ -725,6 +940,7 @@ extern "C" {
                         if (_syncKey.size() > 0) {
                             if (_syncKey.back() > 1 && (vCodeTable == 2 || !containUnicodeCompoundApp(FRONT_APP))) {
                                 //send one more backspace
+                                DBG_TRACE(@" ⌫(sync)");
                                 CGEventTapPostEvent(_proxy, eventBackSpaceDown);
                                 CGEventTapPostEvent(_proxy, eventBackSpaceUp);
                             }
@@ -735,11 +951,13 @@ extern "C" {
                         InsertKeyLength(1);
                     }
                 }
+                DebugEndKey(dbgSeq, dbgStart, _keycode, dbgCode, dbgExt, dbgBs, dbgNew, dbgRecommend, dbgSelRepl);
                 return event;
             } else if (pData->code == vWillProcess || pData->code == vRestore || pData->code == vRestoreAndStartNewSession) { //handle result signal
                 
                 //fix autocomplete
                 if (shouldUseRecommendWorkaround(FRONT_APP) && pData->extCode != 4) {
+                    dbgRecommend = true;
                     if (vFixChromiumBrowser && [_unicodeCompoundApp containsObject:FRONT_APP]) {
                         if (pData->backspaceCount > 0) {
                             SendShiftAndLeftArrow();
@@ -754,6 +972,7 @@ extern "C" {
                 }
 
                 if (shouldUseSelectionReplacement(FRONT_APP) && pData->backspaceCount > 0) {
+                    dbgSelRepl = true;
                     for (_i = 0; _i < pData->backspaceCount; _i++) {
                         SendShiftAndLeftArrow();
                     }
@@ -762,7 +981,9 @@ extern "C" {
                 
                 //send backspace
                 if (pData->backspaceCount > 0 && pData->backspaceCount < MAX_BUFF) {
+                    bool forwardDelete = shouldUseForwardDelete(FRONT_APP);
                     for (_i = 0; _i < pData->backspaceCount; _i++) {
+                        if (forwardDelete) SendForwardDelete();
                         SendBackspace();
                     }
                 }
@@ -787,6 +1008,7 @@ extern "C" {
                 handleMacro();
             }
             
+            DebugEndKey(dbgSeq, dbgStart, _keycode, dbgCode, dbgExt, dbgBs, dbgNew, dbgRecommend, dbgSelRepl);
             return NULL;
         }
         
